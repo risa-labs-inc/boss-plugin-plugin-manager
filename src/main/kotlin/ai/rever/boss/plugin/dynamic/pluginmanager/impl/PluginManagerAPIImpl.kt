@@ -528,7 +528,8 @@ class PluginManagerAPIImpl private constructor(
                 verified = row.verified,
                 iconUrl = row.iconUrl ?: "",
                 createdAt = row.createdAt ?: "",
-                updatedAt = row.updatedAt ?: ""
+                updatedAt = row.updatedAt ?: "",
+                kind = row.kind ?: "",
             )
 
             Result.success(item)
