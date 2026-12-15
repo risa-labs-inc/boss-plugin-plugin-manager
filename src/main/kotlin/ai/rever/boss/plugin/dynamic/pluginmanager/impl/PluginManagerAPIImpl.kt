@@ -79,6 +79,10 @@ class PluginManagerAPIImpl private constructor(
         this(scope, loaderDelegate, reporter,
             InstallerConnections { URL(it).openConnection() as HttpURLConnection }, storeClient)
 
+    internal constructor(scope: CoroutineScope, loaderDelegate: PluginLoaderDelegate?, reporter: TransferReporter,
+                         storeClient: SupabaseClient, connections: (String) -> HttpURLConnection) :
+        this(scope, loaderDelegate, reporter, InstallerConnections(connections), storeClient)
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -422,6 +426,78 @@ class PluginManagerAPIImpl private constructor(
         }
 
     /**
+     * The store row for [pluginId], read as the signed-in user first, then anonymously.
+     *
+     * Same reason as [fetchCatalogueAsUser]: `plugins` is under RLS (can_view_plugin_row), so the anonymous read
+     * cannot see an `org`-visibility plugin, and install, update and app_install then said "Plugin not found" for a
+     * plugin the catalogue had just shown the same person (the Groups Max app, org-visible, on 2026-12-15). The
+     * anonymous read stays as the fallback, so a signed-out user or a failed user read is the old behaviour.
+     */
+    private suspend fun pluginRow(pluginId: String): PluginRow? =
+        readAsUser("plugins?plugin_id=eq.${enc(pluginId)}&select=*", PluginRow.serializer())?.firstOrNull()
+            ?: supabaseClient.from("plugins")
+                .select(Columns.ALL) { filter { eq("plugin_id", pluginId) } }
+                .decodeList<PluginRow>()
+                .firstOrNull()
+
+    /**
+     * Published versions of the plugin row [rowId], newest first, read as the signed-in user first.
+     *
+     * The user read asks for exactly what the anonymous read can see (finalized, approved, stable): an author or a
+     * store admin may also see their own pending or beta versions under RLS, and those must not become "latest" for
+     * an install the store would then refuse to serve.
+     */
+    private suspend fun pluginVersionRows(rowId: String): List<PluginVersionRow> =
+        readAsUser(
+            "plugin_versions?plugin_id=eq.${enc(rowId)}&select=*&order=published_at.desc" +
+                "&review_status=eq.approved&channel=eq.stable&sha256=neq.pending&jar_size=gt.0",
+            PluginVersionRow.serializer(),
+        )?.takeIf { it.isNotEmpty() }
+            ?: supabaseClient.from("plugin_versions")
+                .select(Columns.ALL) {
+                    filter { eq("plugin_id", rowId) }
+                    order("published_at", io.github.jan.supabase.postgrest.query.Order.DESCENDING)
+                }
+                .decodeList<PluginVersionRow>()
+
+    private fun enc(v: String): String = java.net.URLEncoder.encode(v, "UTF-8")
+
+    /**
+     * A PostgREST read as the signed-in user ([path] after `/rest/v1/`), or null to fall back to the anonymous read:
+     * no session, a non-200 (a stale token, an older store without a filtered column) or a body that will not parse.
+     * `apikey` stays the anon key and `Authorization` carries the user, as in [fetchCatalogueAsUser].
+     *
+     * A network failure (store unreachable, timeout) THROWS instead of falling back: the anonymous read cannot see an
+     * org plugin, so falling back turned "the store is down" into "Plugin not found" (seen live with the store blocked).
+     */
+    private suspend fun <T> readAsUser(path: String, serializer: kotlinx.serialization.KSerializer<T>): List<T>? =
+        withContext(Dispatchers.IO) {
+            val token = loaderDelegate?.getAccessToken()?.takeIf { it.isNotBlank() } ?: return@withContext null
+            try {
+                val connection = installConnections.open("$SUPABASE_URL/rest/v1/$path")
+                connection.requestMethod = "GET"
+                connection.setRequestProperty("Accept", "application/json")
+                connection.setRequestProperty("apikey", SUPABASE_ANON_KEY)
+                connection.setRequestProperty("Authorization", "Bearer $token")
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                try {
+                    if (connection.responseCode != 200) return@withContext null
+                    val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(serializer), body)
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                throw java.io.IOException("Plugin store unreachable: ${e.message ?: e::class.simpleName}", e)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    /**
      * Owning organisation per plugin id, from the store's own `/list`.
      *
      * FAILS SILENTLY, ON PURPOSE. This is a badge on a card. If the store is unreachable, the
@@ -486,25 +562,13 @@ class PluginManagerAPIImpl private constructor(
 
     override suspend fun fetchPluginDetails(pluginId: String): Result<PluginStoreItem> = withContext(Dispatchers.IO) {
         try {
-            val row = supabaseClient.from("plugins")
-                .select(Columns.ALL) {
-                    filter {
-                        eq("plugin_id", pluginId)
-                    }
-                }
-                .decodeList<PluginRow>()
-                .firstOrNull()
+            val row = pluginRow(pluginId)
                 ?: return@withContext Result.failure(Exception("Plugin not found: $pluginId"))
 
             val versions = try {
-                supabaseClient.from("plugin_versions")
-                    .select(Columns.ALL) {
-                        filter {
-                            eq("plugin_id", row.id)
-                        }
-                        order("published_at", io.github.jan.supabase.postgrest.query.Order.DESCENDING)
-                    }
-                    .decodeList<PluginVersionRow>()
+                pluginVersionRows(row.id)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 emptyList()
             }
@@ -540,20 +604,10 @@ class PluginManagerAPIImpl private constructor(
 
     override suspend fun fetchPluginVersions(pluginId: String): Result<List<PluginVersionInfo>> = withContext(Dispatchers.IO) {
         try {
-            val row = supabaseClient.from("plugins")
-                .select(Columns.ALL) {
-                    filter { eq("plugin_id", pluginId) }
-                }
-                .decodeList<PluginRow>()
-                .firstOrNull()
+            val row = pluginRow(pluginId)
                 ?: return@withContext Result.failure(Exception("Plugin not found: $pluginId"))
 
-            val versions = supabaseClient.from("plugin_versions")
-                .select(Columns.ALL) {
-                    filter { eq("plugin_id", row.id) }
-                    order("published_at", io.github.jan.supabase.postgrest.query.Order.DESCENDING)
-                }
-                .decodeList<PluginVersionRow>()
+            val versions = pluginVersionRows(row.id)
 
             Result.success(versions.map { v ->
                 PluginVersionInfo(
