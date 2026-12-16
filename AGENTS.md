@@ -164,6 +164,13 @@ The gates apply at these call sites; each has different metadata available:
   never used to infer policy. Tests restore host System properties in `finally`; Gradle fixes
   the fork count at one and explicitly disables JUnit parallel execution.
 
+Non-admin `app_install` / `app_uninstall` accept only store kind `max-app`.
+Kind is author-supplied on INSERT, so uninstall additionally requires an explicitly
+published row and a finalized approved stable version; blank or missing metadata
+refuses before calling the host. Installation uses the ordinary verified download
+path. System, protected and non-unloadable plugins remain refused. MCP policy can
+disable the app tools per machine; the ordinary `plugin_*` mutations stay admin-only.
+
 **A hidden update still gets said out loud.** `loadableUpdates` returns what it held back as well as
 what it kept, and the Updates tab renders "N updates need a newer BOSS" naming each one. Filtering
 them out and saying nothing would have replaced one silence with another: a user on an out-of-date

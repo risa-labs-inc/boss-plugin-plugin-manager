@@ -47,10 +47,11 @@ to disable `terminal-tab` (it hosts the MCP server, so disabling it would cut th
 call arrived on), itself, and any system or non-unloadable plugin.
 
 `app_install` and `app_uninstall` are open to every user, for store plugins of kind `max-app` only, which is how
-Max's Get apps works for non-admins. The store sets `kind` at INSERT and no client can change it, and every
-`max-app` version passes the content-only check (a page plus one inert stub class) and human review before it is
-signed or served; the installer still verifies hash and signature. Anything else, or a store that cannot answer,
-is refused. To turn them off on a machine, deny the tools in the BOSS MCP policy.
+Max's Get apps works for non-admins. Authors can set `kind` at INSERT but cannot change it later; kind alone
+is not approval. Every `max-app` download passes the content-only check (a page plus one inert stub class),
+human review, hash and signature verification. Uninstall additionally requires an explicitly published store row
+with an approved stable version, since it does not download a jar. Missing publication/version metadata, any
+other kind, or a store that cannot answer is refused. To turn them off on a machine, deny the tools in the BOSS MCP policy.
 
 `plugins_list` reads a fresh host snapshot, so its version reflects what is loaded,
 including external hot reloads, rather than a cached version or a staged JAR.

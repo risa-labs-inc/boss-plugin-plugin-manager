@@ -594,6 +594,7 @@ class PluginManagerAPIImpl private constructor(
                 createdAt = row.createdAt ?: "",
                 updatedAt = row.updatedAt ?: "",
                 kind = row.kind ?: "",
+                published = row.published,
             )
 
             Result.success(item)

@@ -79,8 +79,18 @@ class StoreReadAsUserTest {
         suspend fun close() { scope.cancel(); client.close() }
     }
 
-    private val orgApp = """[{"id":"uuid-g","plugin_id":"ai.rever.maxapp.groups","display_name":"Groups","kind":"max-app"}]"""
+    private val orgApp = """[{"id":"uuid-g","plugin_id":"ai.rever.maxapp.groups","display_name":"Groups","kind":"max-app","published":true}]"""
     private val versions = """[{"id":"v2","plugin_id":"uuid-g","version":"1.0.1"},{"id":"v1","plugin_id":"uuid-g","version":"1.0.0"}]"""
+
+    @Test
+    fun `missing or false publication metadata never authorizes app uninstall`() = runBlocking {
+        for (row in listOf(orgApp.replace(",\"published\":true", ""), orgApp.replace("\"published\":true", "\"published\":false"))) {
+            val f = Fixture(token = "user-jwt", userPlugins = row, userVersions = versions)
+            try {
+                assertEquals(false, f.api.fetchPluginDetails("ai.rever.maxapp.groups").getOrThrow().published)
+            } finally { f.close() }
+        }
+    }
 
     @Test
     fun `an org-visible Max app is found by reading as the signed-in user`() = runBlocking {
@@ -88,6 +98,7 @@ class StoreReadAsUserTest {
         try {
             val item = f.api.fetchPluginDetails("ai.rever.maxapp.groups").getOrThrow()
             assertEquals("max-app", item.kind)
+            assertTrue(item.published, "details must carry explicit publication to the uninstall gate")
             assertEquals("1.0.1", item.latestVersion)
             assertEquals(listOf("1.0.1", "1.0.0"), f.api.fetchPluginVersions("ai.rever.maxapp.groups").getOrThrow().map { it.version })
             assertTrue(f.anonTables.isEmpty(), "the anonymous read is only a fallback: ${f.anonTables}")

@@ -32,6 +32,7 @@ class PluginManagerMcpToolsTest {
         var installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
         var versions = listOf(PluginVersionInfo("2.0.0", "1.0.0", compatibility = IpcCompat.Status.UNKNOWN))
         var latest = "2.0.0"
+        var published = true
         var lookupFails = false
         var calls = mutableListOf<MutationCall>()
         var batchCalls = 0
@@ -46,7 +47,7 @@ class PluginManagerMcpToolsTest {
             override suspend fun fetchPluginDetails(pluginId: String): Result<PluginStoreItem> {
                 detailCalls++
                 return if (lookupFails) Result.failure(Exception("Store unavailable"))
-                else Result.success(PluginStoreItem(pluginId = pluginId, latestVersion = latest, kind = kind))
+                else Result.success(PluginStoreItem(pluginId = pluginId, latestVersion = latest, kind = kind, published = published))
             }
             override suspend fun fetchPluginVersions(pluginId: String) = Result.success(versions)
             override suspend fun fetchLatestStoreVersions(pluginIds: List<String>): Result<Map<String, Result<PluginVersionInfo>>> {
@@ -224,6 +225,19 @@ class PluginManagerMcpToolsTest {
             assertTrue(result.isError)
             assertContains(result.text, "9.4.23")
             assertTrue(f.calls.isEmpty())
+        }
+    }
+
+    @Test fun `app_uninstall refuses an author row without a published approved version`() = runBlocking {
+        for ((published, latest) in listOf(false to "2.0.0", true to "", false to "")) {
+            val f = Fixture()
+            f.kind = "max-app"
+            f.published = published
+            f.latest = latest
+            val result = f.call("app_uninstall", "plugin_id" to "fixture")
+            assertTrue(result.isError, result.text)
+            assertContains(result.text, "approved Max app")
+            assertTrue(f.uninstalled.isEmpty())
         }
     }
 

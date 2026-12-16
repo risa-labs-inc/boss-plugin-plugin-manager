@@ -206,17 +206,19 @@ internal class PluginManagerMcpToolProvider(
     /**
      * Whether the store lists [id] as kind `max-app`; an error result when it does not or cannot say.
      *
-     * This is the whole gate that lets [appInstallTool] and [appUninstallTool] skip admin: the store sets kind at
-     * INSERT only (no client may change it), and a max-app version is served only after the content-only check and a
-     * human review, then signed. So every release of such a plugin is a page and an inert stub, and the installer
-     * still verifies hash and signature. Fails closed: a store error or a blank kind is a refusal.
+     * Kind is author-supplied at INSERT and immutable afterwards, so it is not publication proof. Installation
+     * additionally goes through the reviewed/signed download path. Uninstall has no download, so it requires an
+     * explicitly published row with a finalized approved stable version. Lookup errors or missing metadata refuse.
      */
-    private suspend fun requireMaxApp(id: String): McpToolResult? {
+    private suspend fun requireMaxApp(id: String, requirePublished: Boolean = false): McpToolResult? {
         val details = api.fetchPluginDetails(id).getOrElse {
             return error(id, it.message ?: "Store lookup failed", "failed")
         }
         if (details.kind != MAX_APP_KIND) {
             return error(id, "$id is not a Max app in the store; other plugins are installed by an admin (plugin_install)")
+        }
+        if (requirePublished && (!details.published || details.latestVersion.isNullOrBlank())) {
+            return error(id, "$id is not a published approved Max app; ask an admin to remove this plugin")
         }
         return null
     }
@@ -251,7 +253,7 @@ internal class PluginManagerMcpToolProvider(
             if (id in PROTECTED_IDS || info.isSystemPlugin || !info.canUnload) {
                 return@McpToolHandler error(id, "Refusing to uninstall system/non-unloadable plugin $id")
             }
-            requireMaxApp(id)?.let { return@McpToolHandler it }
+            requireMaxApp(id, requirePublished = true)?.let { return@McpToolHandler it }
             when (val r = api.uninstallPlugin(id)) {
                 is UninstallResult.Success -> McpToolResult(buildJsonObject {
                     put("plugin_id", id)
