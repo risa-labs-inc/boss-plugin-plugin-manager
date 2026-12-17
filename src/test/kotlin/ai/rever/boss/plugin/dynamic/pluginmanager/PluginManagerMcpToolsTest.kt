@@ -32,19 +32,24 @@ class PluginManagerMcpToolsTest {
         var installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
         var versions = listOf(PluginVersionInfo("2.0.0", "1.0.0", compatibility = IpcCompat.Status.UNKNOWN))
         var latest = "2.0.0"
+        var published = true
         var lookupFails = false
         var calls = mutableListOf<MutationCall>()
+        /** Through installSignedStoreVersion: the only installer route a non-admin tool may take. */
+        var signedCalls = mutableListOf<MutationCall>()
         var batchCalls = 0
         var detailCalls = 0
         var notInStore = emptySet<String>()
         var failingIds = emptySet<String>()
+        var kind = "plugin"
+        var uninstalled = mutableListOf<String>()
         var result: InstallResult = InstallResult.Success(PluginInfo("fixture", "Fixture", "2.0.0"))
         val api = object : UnusedApi() {
             override fun getInstalledPlugins() = installed
             override suspend fun fetchPluginDetails(pluginId: String): Result<PluginStoreItem> {
                 detailCalls++
                 return if (lookupFails) Result.failure(Exception("Store unavailable"))
-                else Result.success(PluginStoreItem(pluginId = pluginId, latestVersion = latest))
+                else Result.success(PluginStoreItem(pluginId = pluginId, latestVersion = latest, kind = kind, published = published))
             }
             override suspend fun fetchPluginVersions(pluginId: String) = Result.success(versions)
             override suspend fun fetchLatestStoreVersions(pluginIds: List<String>): Result<Map<String, Result<PluginVersionInfo>>> {
@@ -58,6 +63,14 @@ class PluginManagerMcpToolsTest {
             override suspend fun installStoreVersion(pluginId: String, version: String, update: Boolean, allowDowngrade: Boolean): InstallResult {
                 calls += MutationCall(pluginId, version, update, allowDowngrade)
                 return result
+            }
+            override suspend fun installSignedStoreVersion(pluginId: String, version: String, update: Boolean, allowDowngrade: Boolean): InstallResult {
+                signedCalls += MutationCall(pluginId, version, update, allowDowngrade)
+                return result
+            }
+            override suspend fun uninstallPlugin(pluginId: String): UninstallResult {
+                uninstalled += pluginId
+                return UninstallResult.Success
             }
         }
         val tools = PluginManagerMcpToolProvider("toolbox", api).tools().associateBy { it.name }
@@ -153,6 +166,97 @@ class PluginManagerMcpToolsTest {
         }
         assertTrue(tools.getValue("plugin_check_updates").readOnly)
         assertFalse(tools.getValue("plugin_check_updates").requiresAdmin)
+        for (name in listOf("app_install", "app_uninstall")) {
+            assertFalse(tools.getValue(name).requiresAdmin, name)
+            assertFalse(tools.getValue(name).readOnly, name)
+            assertTrue(tools.getValue(name).requiredPermissions.isEmpty(), name)
+        }
+    }
+
+    @Test fun `app tools refuse anything the store does not list as a Max app`() = runBlocking {
+        for (kind in listOf("plugin", "", "MAX-APP", "theme")) {
+            val f = Fixture()
+            f.kind = kind
+            f.installed = emptyList()
+            val install = f.call("app_install", "plugin_id" to "fixture")
+            assertTrue(install.isError, kind)
+            assertContains(install.text, "not a Max app")
+            assertContains(install.text, "\"status\":\"refused\"")
+            f.installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
+            assertTrue(f.call("app_install", "plugin_id" to "fixture").isError, kind)
+            assertTrue(f.call("app_uninstall", "plugin_id" to "fixture").isError, kind)
+            assertTrue((f.calls + f.signedCalls).isEmpty(), kind)
+            assertTrue(f.uninstalled.isEmpty(), kind)
+        }
+    }
+
+    @Test fun `app tools fail closed when the store cannot say what the plugin is`() = runBlocking {
+        val f = Fixture()
+        f.kind = "max-app"
+        f.lookupFails = true
+        f.installed = emptyList()
+        assertContains(f.call("app_install", "plugin_id" to "fixture").text, "\"status\":\"failed\"")
+        f.installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
+        assertTrue(f.call("app_uninstall", "plugin_id" to "fixture").isError)
+        assertTrue((f.calls + f.signedCalls).isEmpty())
+        assertTrue(f.uninstalled.isEmpty())
+    }
+
+    @Test fun `app_install installs a missing Max app and updates an installed one`() = runBlocking {
+        val f = Fixture()
+        f.kind = "max-app"
+        f.installed = emptyList()
+        val installed = f.call("app_install", "plugin_id" to "fixture")
+        assertFalse(installed.isError, installed.text)
+        assertContains(installed.text, "\"status\":\"installed\"")
+        assertEquals(MutationCall("fixture", "2.0.0", false, false), f.signedCalls.single())
+        f.installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
+        val updated = f.call("app_install", "plugin_id" to "fixture")
+        assertContains(updated.text, "\"status\":\"updated\"")
+        assertEquals(MutationCall("fixture", "2.0.0", true, false), f.signedCalls.last())
+        f.installed = listOf(PluginInfo("fixture", "Fixture", "2.0.0"))
+        assertContains(f.call("app_install", "plugin_id" to "fixture").text, "already_latest")
+        assertEquals(2, f.signedCalls.size)
+        assertTrue(f.calls.isEmpty(), "a non-admin tool must never take the route that allows unsigned jars")
+        assertTrue(f.call("app_install", "plugin_id" to "fixture", "version" to " ").isError)
+        assertTrue(f.call("app_install").isError)
+    }
+
+    @Test fun `app_install keeps the version gates`() = runBlocking {
+        withProperty("boss.app.version", "9.4.22") {
+            val f = Fixture()
+            f.kind = "max-app"
+            f.installed = emptyList()
+            f.versions = f.versions.map { it.copy(minBossVersion = "9.4.23") }
+            val result = f.call("app_install", "plugin_id" to "fixture")
+            assertTrue(result.isError)
+            assertContains(result.text, "9.4.23")
+            assertTrue((f.calls + f.signedCalls).isEmpty())
+        }
+    }
+
+    @Test fun `app_uninstall refuses an author row without a published approved version`() = runBlocking {
+        for ((published, latest) in listOf(false to "2.0.0", true to "", false to "")) {
+            val f = Fixture()
+            f.kind = "max-app"
+            f.published = published
+            f.latest = latest
+            val result = f.call("app_uninstall", "plugin_id" to "fixture")
+            assertTrue(result.isError, result.text)
+            assertContains(result.text, "approved Max app")
+            assertTrue(f.uninstalled.isEmpty())
+        }
+    }
+
+    @Test fun `app_uninstall removes an installed Max app only`() = runBlocking {
+        val f = Fixture()
+        f.kind = "max-app"
+        assertContains(f.call("app_uninstall", "plugin_id" to "fixture").text, "\"status\":\"uninstalled\"")
+        assertEquals(listOf("fixture"), f.uninstalled)
+        assertTrue(f.call("app_uninstall", "plugin_id" to "absent").isError)
+        f.installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0", isSystemPlugin = true))
+        assertTrue(f.call("app_uninstall", "plugin_id" to "fixture").isError)
+        assertEquals(1, f.uninstalled.size)
     }
 
     @Test fun `protected MCP plugins cannot update even when unloadable`() = runBlocking {
@@ -302,7 +406,7 @@ class PluginManagerMcpToolsTest {
         val provider = type.declaredConstructors.single { it.parameterCount == 3 }
             .newInstance("toolbox", f.api, snapshot)
         val tools = type.getMethod("tools").invoke(provider) as List<*>
-        assertEquals(6, tools.size)
+        assertEquals(8, tools.size)
         val adminNames = tools.filter { tool -> tool!!.javaClass.getMethod("getRequiresAdmin").invoke(tool) == true }
             .map { tool -> tool!!.javaClass.getMethod("getName").invoke(tool) }.toSet()
         assertEquals(setOf("plugin_enable", "plugin_disable", "plugin_update", "plugin_install"), adminNames)

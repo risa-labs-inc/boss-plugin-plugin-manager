@@ -8,6 +8,7 @@ import ai.rever.boss.plugin.dynamic.pluginmanager.api.InstallResult
 import ai.rever.boss.plugin.dynamic.pluginmanager.api.PluginInfo
 import ai.rever.boss.plugin.dynamic.pluginmanager.api.PluginManagerAPI
 import ai.rever.boss.plugin.dynamic.pluginmanager.api.PluginVersionInfo
+import ai.rever.boss.plugin.dynamic.pluginmanager.api.UninstallResult
 import ai.rever.boss.plugin.dynamic.pluginmanager.api.blockedReason
 import ai.rever.boss.plugin.dynamic.pluginmanager.impl.isVersionNewer
 import kotlinx.serialization.json.JsonArray
@@ -121,6 +122,8 @@ internal class PluginManagerMcpToolProvider(
         ),
         mutationTool("plugin_update", update = true),
         mutationTool("plugin_install", update = false),
+        appInstallTool(),
+        appUninstallTool(),
     )
 
     /** The resolved store version plus every published version, for a loadable-version hint. */
@@ -156,43 +159,114 @@ internal class PluginManagerMcpToolProvider(
         handler = McpToolHandler { args ->
             val id = args.string("plugin_id")?.takeIf { it.isNotBlank() }
                 ?: return@McpToolHandler error(null, "Missing required argument: plugin_id")
-            if (update && id in PROTECTED_IDS) {
-                return@McpToolHandler error(id, "Refusing to update MCP channel plugin $id during a tool call; use Toolbox UI")
-            }
             val version = args.string("version")
             if (version != null && version.isBlank()) return@McpToolHandler error(id, "version must not be blank")
-            val existing = installedSnapshot().firstOrNull { it.pluginId == id }
-            if (update && existing == null) return@McpToolHandler error(id, "Plugin not installed: $id")
-            if (!update && existing != null) return@McpToolHandler error(id, "Plugin already installed; use plugin_update")
-            val (target, versions) = target(id, version).getOrElse {
-                return@McpToolHandler error(id, it.message ?: "Store lookup failed",
-                    if (it is NoSuchStoreVersion) "refused" else "failed")
+            mutate(id, version, update)
+        },
+    )
+
+    /**
+     * Install ([update] false) or update [id] from the store, pinned to [version] or the latest loadable release.
+     * [signedOnly] refuses a version the store did not sign; every caller that is not admin-only must set it.
+     */
+    private suspend fun mutate(id: String, version: String?, update: Boolean, signedOnly: Boolean = false): McpToolResult {
+        if (update && id in PROTECTED_IDS) {
+            return error(id, "Refusing to update MCP channel plugin $id during a tool call; use Toolbox UI")
+        }
+        val existing = installedSnapshot().firstOrNull { it.pluginId == id }
+        if (update && existing == null) return error(id, "Plugin not installed: $id")
+        if (!update && existing != null) return error(id, "Plugin already installed; use plugin_update")
+        val (target, versions) = target(id, version).getOrElse {
+            return error(id, it.message ?: "Store lookup failed", if (it is NoSuchStoreVersion) "refused" else "failed")
+        }
+        if (existing != null && (target.version == existing.version ||
+                (version == null && !isVersionNewer(target.version, existing.version)))) {
+            return outcome(id, if (version == null) "already_latest" else "already_installed", existing.version, existing.version, false)
+        }
+        target.blockedReason()?.let { reason ->
+            // MCP callers cannot see the UI's "needs newer BOSS" notice, so name an alternative.
+            val hint = if (version == null) newestLoadable(versions, existing?.version)
+                ?.let { "; newest version loadable here is $it (pass it as version)" }.orEmpty() else ""
+            return error(id, reason + hint)
+        }
+        // Pin the resolved store version. This is the UI version picker's shared path,
+        // so a GitHub-origin install cannot redirect an MCP store update to GitHub.
+        val result = if (signedOnly) api.installSignedStoreVersion(id, target.version, update, allowDowngrade = version != null)
+            else api.installStoreVersion(id, target.version, update, allowDowngrade = version != null)
+        return when (result) {
+            is InstallResult.Success -> outcome(id, if (update) "updated" else "installed",
+                existing?.version, result.plugin.version,
+                result.needsRestart)
+            is InstallResult.AlreadyInstalled -> outcome(id, if (version == null) "already_latest" else "already_installed", result.currentVersion, result.currentVersion, false)
+            is InstallResult.DownloadFailed -> error(id, result.error, when {
+                result.wasBusy() -> "busy"
+                result.wasRefused() -> "refused"
+                else -> "failed"
+            })
+            is InstallResult.LoadFailed -> error(id, result.error, "failed")
+            is InstallResult.VersionConflict -> error(id, "Requires ${result.required}; available ${result.available}", "failed")
+        }
+    }
+
+    /**
+     * Whether the store lists [id] as kind `max-app`; an error result when it does not or cannot say.
+     *
+     * Kind is author-supplied at INSERT and immutable afterwards, so it is not publication proof. Installation
+     * additionally goes through the reviewed/signed download path. Uninstall has no download, so it requires an
+     * explicitly published row with a finalized approved stable version. Lookup errors or missing metadata refuse.
+     */
+    private suspend fun requireMaxApp(id: String, requirePublished: Boolean = false): McpToolResult? {
+        val details = api.fetchPluginDetails(id).getOrElse {
+            return error(id, it.message ?: "Store lookup failed", "failed")
+        }
+        if (details.kind != MAX_APP_KIND) {
+            return error(id, "$id is not a Max app in the store; other plugins are installed by an admin (plugin_install)")
+        }
+        if (requirePublished && (!details.published || details.latestVersion.isNullOrBlank())) {
+            return error(id, "$id is not a published approved Max app; ask an admin to remove this plugin")
+        }
+        return null
+    }
+
+    private fun appInstallTool() = McpToolDefinition.withRbac(
+        name = "app_install",
+        description = "Install or update a Max app: a store plugin of kind max-app (content-only, reviewed and signed by the store), at latest or an explicit version. Open to every signed-in user; any other plugin, and any version without a store signature, is refused (an admin installs those with plugin_install). Uses the same installer as plugin_install. Returns the same JSON outcome as plugin_install / plugin_update.",
+        inputSchema = VERSION_SCHEMA,
+        readOnly = false,
+        requiresAdmin = false,
+        handler = McpToolHandler { args ->
+            val id = args.string("plugin_id")?.takeIf { it.isNotBlank() }
+                ?: return@McpToolHandler error(null, "Missing required argument: plugin_id")
+            val version = args.string("version")
+            if (version != null && version.isBlank()) return@McpToolHandler error(id, "version must not be blank")
+            requireMaxApp(id)?.let { return@McpToolHandler it }
+            mutate(id, version, update = installedSnapshot().any { it.pluginId == id }, signedOnly = true)
+        },
+    )
+
+    private fun appUninstallTool() = McpToolDefinition.withRbac(
+        name = "app_uninstall",
+        description = "Uninstall a Max app (an installed store plugin of kind max-app). Open to every signed-in user; any other plugin is refused. Returns JSON status uninstalled, or an error with refused or failed.",
+        inputSchema = ID_SCHEMA,
+        readOnly = false,
+        requiresAdmin = false,
+        handler = McpToolHandler { args ->
+            val id = args.string("plugin_id")?.takeIf { it.isNotBlank() }
+                ?: return@McpToolHandler error(null, "Missing required argument: plugin_id")
+            val info = installedSnapshot().firstOrNull { it.pluginId == id }
+                ?: return@McpToolHandler error(id, "Plugin not installed: $id")
+            if (id in PROTECTED_IDS || info.isSystemPlugin || !info.canUnload) {
+                return@McpToolHandler error(id, "Refusing to uninstall system/non-unloadable plugin $id")
             }
-            if (existing != null && (target.version == existing.version ||
-                    (version == null && !isVersionNewer(target.version, existing.version)))) {
-                return@McpToolHandler outcome(id, if (version == null) "already_latest" else "already_installed", existing.version, existing.version, false)
-            }
-            target.blockedReason()?.let { reason ->
-                // MCP callers cannot see the UI's "needs newer BOSS" notice, so name an alternative.
-                val hint = if (version == null) newestLoadable(versions, existing?.version)
-                    ?.let { "; newest version loadable here is $it (pass it as version)" }.orEmpty() else ""
-                return@McpToolHandler error(id, reason + hint)
-            }
-            // Pin the resolved store version. This is the UI version picker's shared path,
-            // so a GitHub-origin install cannot redirect an MCP store update to GitHub.
-            val result = api.installStoreVersion(id, target.version, update, allowDowngrade = version != null)
-            when (result) {
-                is InstallResult.Success -> outcome(id, if (update) "updated" else "installed",
-                    existing?.version, result.plugin.version,
-                    result.needsRestart)
-                is InstallResult.AlreadyInstalled -> outcome(id, if (version == null) "already_latest" else "already_installed", result.currentVersion, result.currentVersion, false)
-                is InstallResult.DownloadFailed -> error(id, result.error, when {
-                    result.wasBusy() -> "busy"
-                    result.wasRefused() -> "refused"
-                    else -> "failed"
-                })
-                is InstallResult.LoadFailed -> error(id, result.error, "failed")
-                is InstallResult.VersionConflict -> error(id, "Requires ${result.required}; available ${result.available}", "failed")
+            requireMaxApp(id, requirePublished = true)?.let { return@McpToolHandler it }
+            when (val r = api.uninstallPlugin(id)) {
+                is UninstallResult.Success -> McpToolResult(buildJsonObject {
+                    put("plugin_id", id)
+                    put("status", "uninstalled")
+                }.toString())
+                is UninstallResult.NotFound -> error(id, "Plugin not installed: $id")
+                is UninstallResult.CannotUnload -> error(id, r.reason)
+                is UninstallResult.Failed -> error(id, r.error, "failed")
             }
         },
     )
@@ -220,6 +294,7 @@ internal class PluginManagerMcpToolProvider(
     }.toString(), isError = true)
 
     private companion object {
+        const val MAX_APP_KIND = "max-app"
         const val CHECK_SCHEMA = """{"type":"object","properties":{"plugin_id":{"type":"string","description":"Optional installed plugin id; omit to check all installed plugins."}}}"""
         const val VERSION_SCHEMA = """{"type":"object","properties":{"plugin_id":{"type":"string","minLength":1},"version":{"type":"string","minLength":1,"description":"Published store version; omit for latest."}},"required":["plugin_id"]}"""
         val PROTECTED_IDS = setOf(

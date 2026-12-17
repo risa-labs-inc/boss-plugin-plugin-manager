@@ -84,6 +84,14 @@ interface PluginManagerAPI {
         InstallResult.DownloadFailed("Store install/update with lease intent checks is unsupported")
 
     /**
+     * [installStoreVersion] for callers who are not admins (`app_install`): the store must give both a SHA-256 and a
+     * signature, the signature must be on disk for the host to check, and a system or non-unloadable plugin is refused.
+     * The host rejects a wrong signature but only warns about a missing one, so "missing" has to be refused here.
+     */
+    suspend fun installSignedStoreVersion(pluginId: String, version: String, update: Boolean, allowDowngrade: Boolean = false): InstallResult =
+        InstallResult.DownloadFailed("Signed store install/update is unsupported")
+
+    /**
      * Batch latest-version lookup, including current and host-blocked versions.
      * Absent IDs are not in the store or have no published version; per-ID failures mean a
      * published latest version whose version metadata could not be read.

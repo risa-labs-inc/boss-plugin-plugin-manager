@@ -35,7 +35,11 @@ import kotlin.test.assertTrue
 // serial within each JVM if test parallelism is configured in the future.
 /** Exercise real API routes against isolated disk/delegate state and in-memory HTTP responses. */
 class PluginInstallerLeaseApiTest {
-    private companion object { const val ID = "test.plugin" }
+    private companion object {
+        const val ID = "test.plugin"
+        const val JAR_URL = "https://fixture.invalid/incoming.jar"
+        const val GOOD_SIGNATURE = "fixture-signature"
+    }
 
     private class MemoryConnection(bytes: ByteArray, private val status: Int = 200) :
         HttpURLConnection(URL("https://fixture.invalid/response")) {
@@ -73,6 +77,7 @@ class PluginInstallerLeaseApiTest {
         var failLoad = false
         var loadFailure: Throwable? = null
         var onLoad: ((String) -> Unit)? = null
+        var rejects: (String) -> Boolean = { false }
         override fun getLoadedPlugins(): List<LoadedPluginInfo> {
             reads++
             onRead?.invoke()
@@ -82,8 +87,9 @@ class PluginInstallerLeaseApiTest {
             loads++
             onLoad?.invoke(jarPath)
             loadFailure?.let { throw it }
-            if (failLoad) return null
-            return LoadedPluginInfo(ID, "Fixture", "2.0.0", jarPath = jarPath).also { loaded = listOf(it) }
+            if (failLoad || rejects(jarPath)) return null
+            val version = if (jarPath.endsWith("installed.jar")) "1.0.0" else "2.0.0"
+            return LoadedPluginInfo(ID, "Fixture", version, jarPath = jarPath).also { loaded = listOf(it) }
         }
         override suspend fun unloadPlugin(pluginId: String): Boolean {
             unloads++
@@ -271,6 +277,147 @@ class PluginInstallerLeaseApiTest {
             assertEquals(if (update) 1 else 0, delegate.unloads)
             assertTrue(requests.first().endsWith("/download/2.0.0"))
             assertFalse(requests.any { it.contains("github.com") })
+        }
+    }
+
+    private fun sha(bytes: ByteArray) = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it) }
+
+    /** `app_install` as Max calls it: the real tool and installer, a non-admin delegate, and store details of [kind]. */
+    private suspend fun Fixture.appInstall(kind: String = "max-app"): ai.rever.boss.plugin.api.McpToolResult {
+        val mcpApi = object : ai.rever.boss.plugin.dynamic.pluginmanager.api.PluginManagerAPI by api {
+            override suspend fun fetchPluginDetails(pluginId: String) = Result.success(
+                ai.rever.boss.plugin.dynamic.pluginmanager.api.PluginStoreItem(pluginId = ID, latestVersion = "2.0.0", kind = kind, published = true))
+            override suspend fun fetchPluginVersions(pluginId: String) = Result.success(listOf(
+                ai.rever.boss.plugin.dynamic.pluginmanager.api.PluginVersionInfo("2.0.0", "1.0.0",
+                    compatibility = ai.rever.boss.plugin.dynamic.pluginmanager.api.IpcCompat.Status.UNKNOWN)))
+        }
+        return PluginManagerMcpToolProvider("toolbox", mcpApi, api::currentInstalledPlugins)
+            .tools().single { it.name == "app_install" }.handler.call(ai.rever.boss.plugin.api.McpToolArgs(mapOf("plugin_id" to ID)))
+    }
+
+    /** The store's answer for 2.0.0: [served] bytes, with the hash and signature it claims for them. */
+    private fun Fixture.store(served: ByteArray, sha256: String?, signature: String?) {
+        fun field(name: String, v: String?) = if (v == null) "" else ",\"$name\":\"$v\""
+        connection = { url ->
+            if (url == JAR_URL) MemoryConnection(served)
+            else MemoryConnection("""{"downloadUrl":"$JAR_URL","version":"2.0.0"${field("sha256", sha256)}${field("signature", signature)}}""".toByteArray())
+        }
+        // What the host's loader does: a wrong signature never loads, a missing one only warns.
+        delegate.rejects = { path -> File("$path.sig").let { it.exists() && it.readText() != GOOD_SIGNATURE } }
+    }
+
+    /** Jars, sidecars and part files; not the installer's own lock folder. */
+    private fun Fixture.jars() = plugins.listFiles().orEmpty().map { it.name }.filterNot { it == ".plugin-update-locks" }.toSet()
+
+    @Test
+    fun `app_install installs and updates a signed Max app`() = runBlocking {
+        for (update in listOf(false, true)) fixture {
+            if (!update) delegate.loaded = emptyList()
+            store(jar(), sha(jar()), GOOD_SIGNATURE)
+            val result = appInstall()
+            assertFalse(result.isError, result.text)
+            assertTrue(result.text.contains(if (update) "\"status\":\"updated\"" else "\"status\":\"installed\""), result.text)
+            assertEquals("2.0.0", delegate.loaded.single().version)
+            assertEquals(GOOD_SIGNATURE, File("${delegate.loaded.single().jarPath}.sig").readText())
+        }
+    }
+
+    @Test
+    fun `app_install refuses an ordinary plugin, however well signed`() = runBlocking {
+        for (update in listOf(false, true)) fixture {
+            if (!update) delegate.loaded = emptyList()
+            store(jar(), sha(jar()), GOOD_SIGNATURE)
+            val result = appInstall(kind = "plugin")
+            assertTrue(result.isError)
+            assertTrue(result.text.contains("\"status\":\"refused\""), result.text)
+            assertTrue(requests.isEmpty(), "nothing may be downloaded: $requests")
+            assertNoMutation()
+        }
+    }
+
+    @Test
+    fun `app_install refuses a version with no signature or no hash before downloading it`() = runBlocking {
+        for (update in listOf(false, true)) for ((hash, signature) in listOf(
+            sha(jar()) to null, sha(jar()) to "", null to GOOD_SIGNATURE, "" to GOOD_SIGNATURE, null to null)) fixture {
+            if (!update) delegate.loaded = emptyList()
+            val before = jars()
+            store(jar(), hash, signature)
+            val result = appInstall()
+            assertTrue(result.isError, "hash=$hash signature=$signature")
+            assertTrue(result.text.contains("\"status\":\"refused\""), result.text)
+            assertTrue(result.text.contains("not signed by the plugin store"), result.text)
+            assertFalse(JAR_URL in requests)
+            assertEquals(before, jars())
+            assertNoMutation()
+        }
+    }
+
+    @Test
+    fun `app_install discards a jar that does not match the store's hash`() = runBlocking {
+        for (update in listOf(false, true)) fixture {
+            if (!update) delegate.loaded = emptyList()
+            val before = jars()
+            store(served = jar(payload = "tampered"), sha256 = sha(jar()), signature = GOOD_SIGNATURE)
+            val result = appInstall()
+            assertTrue(result.isError)
+            assertTrue(result.text.contains("SHA-256"), result.text)
+            assertEquals(before, jars())
+            assertNoMutation()
+        }
+    }
+
+    @Test
+    fun `app_install leaves nothing behind when the host rejects the signature`() = runBlocking {
+        // The store's hash matches the tampered bytes (a compromised row), so only the signature can tell.
+        for (update in listOf(false, true)) fixture {
+            if (!update) delegate.loaded = emptyList()
+            val before = jars()
+            val tampered = jar(payload = "tampered")
+            store(tampered, sha(tampered), "signature-for-other-bytes")
+            val result = appInstall()
+            assertTrue(result.isError)
+            assertTrue(result.text.contains("\"status\":\"failed\""), result.text)
+            assertEquals(before, jars())
+            assertEquals("irreplaceable installed bytes", original.readText())
+            // The version that worked is running again, not waiting for a restart.
+            assertEquals(if (update) listOf(original.path) else emptyList(), delegate.loaded.map { it.jarPath })
+        }
+    }
+
+    @Test
+    fun `app_install does not load a jar whose signature could not be saved`() = runBlocking {
+        fixture {
+            delegate.loaded = emptyList()
+            store(jar(), sha(jar()), GOOD_SIGNATURE)
+            // A directory where the sidecar goes makes the best-effort write fail.
+            File(plugins, "test_plugin_2.0.0.jar.sig").mkdirs()
+            val result = appInstall()
+            assertTrue(result.isError)
+            assertTrue(result.text.contains("Could not save the store signature"), result.text)
+            assertEquals(0, delegate.loads)
+            assertFalse(File(plugins, "test_plugin_2.0.0.jar").exists())
+        }
+    }
+
+    @Test
+    fun `app_install never swaps a system or locked plugin's jar`() = runBlocking {
+        fixture {
+            delegate.loaded = listOf(info("1.0.0", locked = true))
+            store(jar(), sha(jar()), GOOD_SIGNATURE)
+            val result = appInstall()
+            assertTrue(result.isError)
+            assertTrue(result.text.contains("\"status\":\"refused\""), result.text)
+            assertTrue(requests.isEmpty())
+            assertNoMutation()
+        }
+    }
+
+    @Test
+    fun `the admin route still accepts a version from before store signing`() = runBlocking {
+        fixture {
+            store(jar(), sha(jar()), signature = null)
+            assertIs<InstallResult.Success>(api.installStoreVersion(ID, "2.0.0", update = true))
         }
     }
 

@@ -85,7 +85,16 @@ data class PluginStoreItem(
      * rather than a nullable: a failed lookup must render no badge, never a broken one.
      */
     val orgId: String = "",
-    val orgSlug: String = ""
+    val orgSlug: String = "",
+    /**
+     * The store's `plugins.kind`: `plugin` or `max-app`. Filled by [PluginManagerAPI.fetchPluginDetails] only; blank
+     * elsewhere. `max-app` is set at INSERT and never changed by a client, and every version of one passes the store's
+     * content-only check and human review before it is signed or served, which is what lets `app_install` run for
+     * non-admins. Blank is never treated as an app.
+     */
+    val kind: String = "",
+    /** True only when the details row explicitly reports publication; missing metadata fails closed. */
+    val published: Boolean = false
 )
 
 /**
@@ -276,9 +285,10 @@ data class PluginRow(
     val type: String? = null,
     @SerialName("api_version") val apiVersion: String? = null,
     val verified: Boolean = false,
-    val published: Boolean = true,
+    val published: Boolean = false,
     @SerialName("created_at") val createdAt: String? = null,
-    @SerialName("updated_at") val updatedAt: String? = null
+    @SerialName("updated_at") val updatedAt: String? = null,
+    val kind: String? = null
 )
 
 /**

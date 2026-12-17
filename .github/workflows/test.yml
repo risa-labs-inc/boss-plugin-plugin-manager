@@ -68,6 +68,17 @@ jobs:
         shell: bash
         run: ./gradlew buildPluginJar verifyNoApiLeak --no-daemon
 
+      # Keep the already-validated jar available for dedicated test-pod checks. This is a private CI artifact,
+      # not a GitHub release or Plugin Store publication; no credentials need to leave the build workflow.
+      - name: Upload the tested plugin jar
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-jar
+          path: build/libs/boss-plugin-plugin-manager-*.jar
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Upload test report on failure
         if: failure()
         uses: actions/upload-artifact@v4
