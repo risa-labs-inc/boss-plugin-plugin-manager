@@ -167,8 +167,10 @@ The gates apply at these call sites; each has different metadata available:
 Non-admin `app_install` / `app_uninstall` accept only store kind `max-app`.
 Kind is author-supplied on INSERT, so uninstall additionally requires an explicitly
 published row and a finalized approved stable version; blank or missing metadata
-refuses before calling the host. Installation uses the ordinary verified download
-path. System, protected and non-unloadable plugins remain refused. MCP policy can
+refuses before calling the host. Installation goes through `installSignedStoreVersion`:
+the host rejects a wrong signature but only warns about a missing one, so a version without
+a SHA-256 and a store signature is refused before download, and a jar the host will not load
+is removed. Never point a non-admin tool at `installStoreVersion`, which allows unsigned versions. System, protected and non-unloadable plugins remain refused. MCP policy can
 disable the app tools per machine; the ordinary `plugin_*` mutations stay admin-only.
 
 **A hidden update still gets said out loud.** `loadableUpdates` returns what it held back as well as
