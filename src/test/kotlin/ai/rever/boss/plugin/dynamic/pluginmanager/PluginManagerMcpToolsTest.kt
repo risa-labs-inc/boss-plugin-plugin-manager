@@ -35,6 +35,8 @@ class PluginManagerMcpToolsTest {
         var published = true
         var lookupFails = false
         var calls = mutableListOf<MutationCall>()
+        /** Through installSignedStoreVersion: the only installer route a non-admin tool may take. */
+        var signedCalls = mutableListOf<MutationCall>()
         var batchCalls = 0
         var detailCalls = 0
         var notInStore = emptySet<String>()
@@ -60,6 +62,10 @@ class PluginManagerMcpToolsTest {
             }
             override suspend fun installStoreVersion(pluginId: String, version: String, update: Boolean, allowDowngrade: Boolean): InstallResult {
                 calls += MutationCall(pluginId, version, update, allowDowngrade)
+                return result
+            }
+            override suspend fun installSignedStoreVersion(pluginId: String, version: String, update: Boolean, allowDowngrade: Boolean): InstallResult {
+                signedCalls += MutationCall(pluginId, version, update, allowDowngrade)
                 return result
             }
             override suspend fun uninstallPlugin(pluginId: String): UninstallResult {
@@ -179,7 +185,7 @@ class PluginManagerMcpToolsTest {
             f.installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
             assertTrue(f.call("app_install", "plugin_id" to "fixture").isError, kind)
             assertTrue(f.call("app_uninstall", "plugin_id" to "fixture").isError, kind)
-            assertTrue(f.calls.isEmpty(), kind)
+            assertTrue((f.calls + f.signedCalls).isEmpty(), kind)
             assertTrue(f.uninstalled.isEmpty(), kind)
         }
     }
@@ -192,7 +198,7 @@ class PluginManagerMcpToolsTest {
         assertContains(f.call("app_install", "plugin_id" to "fixture").text, "\"status\":\"failed\"")
         f.installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
         assertTrue(f.call("app_uninstall", "plugin_id" to "fixture").isError)
-        assertTrue(f.calls.isEmpty())
+        assertTrue((f.calls + f.signedCalls).isEmpty())
         assertTrue(f.uninstalled.isEmpty())
     }
 
@@ -203,14 +209,15 @@ class PluginManagerMcpToolsTest {
         val installed = f.call("app_install", "plugin_id" to "fixture")
         assertFalse(installed.isError, installed.text)
         assertContains(installed.text, "\"status\":\"installed\"")
-        assertEquals(MutationCall("fixture", "2.0.0", false, false), f.calls.single())
+        assertEquals(MutationCall("fixture", "2.0.0", false, false), f.signedCalls.single())
         f.installed = listOf(PluginInfo("fixture", "Fixture", "1.0.0"))
         val updated = f.call("app_install", "plugin_id" to "fixture")
         assertContains(updated.text, "\"status\":\"updated\"")
-        assertEquals(MutationCall("fixture", "2.0.0", true, false), f.calls.last())
+        assertEquals(MutationCall("fixture", "2.0.0", true, false), f.signedCalls.last())
         f.installed = listOf(PluginInfo("fixture", "Fixture", "2.0.0"))
         assertContains(f.call("app_install", "plugin_id" to "fixture").text, "already_latest")
-        assertEquals(2, f.calls.size)
+        assertEquals(2, f.signedCalls.size)
+        assertTrue(f.calls.isEmpty(), "a non-admin tool must never take the route that allows unsigned jars")
         assertTrue(f.call("app_install", "plugin_id" to "fixture", "version" to " ").isError)
         assertTrue(f.call("app_install").isError)
     }
@@ -224,7 +231,7 @@ class PluginManagerMcpToolsTest {
             val result = f.call("app_install", "plugin_id" to "fixture")
             assertTrue(result.isError)
             assertContains(result.text, "9.4.23")
-            assertTrue(f.calls.isEmpty())
+            assertTrue((f.calls + f.signedCalls).isEmpty())
         }
     }
 

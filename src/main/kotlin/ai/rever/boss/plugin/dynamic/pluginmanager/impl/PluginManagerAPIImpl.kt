@@ -637,6 +637,18 @@ class PluginManagerAPIImpl private constructor(
     }
 
     override suspend fun installStoreVersion(pluginId: String, version: String, update: Boolean, allowDowngrade: Boolean): InstallResult =
+        installStoreVersion(pluginId, version, update, allowDowngrade, requireSigned = false)
+
+    override suspend fun installSignedStoreVersion(pluginId: String, version: String, update: Boolean, allowDowngrade: Boolean): InstallResult =
+        installStoreVersion(pluginId, version, update, allowDowngrade, requireSigned = true)
+
+    private suspend fun installStoreVersion(
+        pluginId: String,
+        version: String,
+        update: Boolean,
+        allowDowngrade: Boolean,
+        requireSigned: Boolean,
+    ): InstallResult =
         withContext(Dispatchers.IO) {
             withUpdateLease(pluginId) {
                 // Live host state, not the Toolbox cache: another installer may have changed this
@@ -652,8 +664,12 @@ class PluginManagerAPIImpl private constructor(
                 if (existing != null && (existing.version == version || (!allowDowngrade && !isVersionNewer(version, existing.version)))) {
                     return@withUpdateLease InstallResult.AlreadyInstalled(existing.version)
                 }
+                // The locked path swaps the jar on disk without loading it, so the host would not check it now.
+                if (requireSigned && existing != null && (existing.isSystemPlugin || !existing.canUnload)) {
+                    return@withUpdateLease policyRefusal("Refusing to replace system/non-unloadable plugin $pluginId")
+                }
                 withDownloadTracking(pluginId, existing?.displayName ?: fallbackDisplayName(pluginId), update) {
-                    installVersionInternal(pluginId, version, existing, pluginId)
+                    installVersionInternal(pluginId, version, existing, pluginId, requireSigned)
                 }
             }
         }
@@ -662,7 +678,8 @@ class PluginManagerAPIImpl private constructor(
         pluginId: String,
         version: String,
         existing: PluginInfo?,
-        progressKey: String
+        progressKey: String,
+        requireSigned: Boolean = false
     ): InstallResult {
         val previousVersion = existing?.version
 
@@ -686,7 +703,7 @@ class PluginManagerAPIImpl private constructor(
         // install, and the host log shows the shape exactly - `Plugin uninstalled successfully`
         // followed by nothing at all. The download is the part that can fail, so it has to happen
         // before anything is destroyed.
-        val result = downloadFromStore(pluginId, version, progressKey)
+        val result = downloadFromStore(pluginId, version, progressKey, requireSigned)
         if (result is InstallResult.Success && previousVersion != null) {
             _events.emit(PluginEvent.PluginUpdated(result.plugin, previousVersion))
         }
@@ -935,7 +952,8 @@ class PluginManagerAPIImpl private constructor(
     private suspend fun downloadFromStore(
         pluginId: String,
         version: String? = null,
-        progressKey: String = pluginId
+        progressKey: String = pluginId,
+        requireSigned: Boolean = false
     ): InstallResult {
         // Capture the currently tracked JAR path (if any) before installing,
         // so the old version's file can be removed after a successful load.
@@ -987,6 +1005,11 @@ class PluginManagerAPIImpl private constructor(
             // so only in its log). Blank resolves to UNKNOWN and installs, which is what keeps
             // this working against a store that does not send the field yet.
             bossFloorRefusal(downloadInfo)?.let { return it }
+            // Before the jar is even fetched: the checks below skip a blank hash, and the host only warns about a
+            // jar with no signature.
+            if (requireSigned && (downloadInfo.sha256.isBlank() || downloadInfo.signature.isNullOrBlank())) {
+                return policyRefusal("Version ${downloadInfo.version} is not signed by the plugin store")
+            }
             if (version == null && downloadInfo.version.isNotBlank()) {
                 getInstalledPlugin(pluginId)?.takeIf { !isVersionNewer(downloadInfo.version, it.version) }
                     ?.let { return InstallResult.AlreadyInstalled(it.version) }
@@ -1064,9 +1087,12 @@ class PluginManagerAPIImpl private constructor(
             // After the promotion, never before: a sidecar sitting next to bytes that are still
             // being written is a present-but-wrong signature, which hard-fails the load.
             persistSignatureSidecar(destFile, downloadInfo.signature)
+            // That write is best effort, and without the sidecar the host would load the jar as merely unsigned.
+            val signatureMissing = requireSigned &&
+                runCatching { File("${destFile.absolutePath}.sig").readText() }.getOrNull() != downloadInfo.signature
 
             // Load the plugin via delegate
-            val loadedInfo = loaderDelegate?.loadPlugin(destFile.absolutePath)
+            val loadedInfo = if (signatureMissing) null else loaderDelegate?.loadPlugin(destFile.absolutePath)
             if (loadedInfo == null) {
                 // The new JAR is verified but will not load, and `cleanupOldVersionJars` below
                 // never ran - so the previous version is still on disk. Leaving both would put
@@ -1081,9 +1107,16 @@ class PluginManagerAPIImpl private constructor(
                 if (previous != null && previous.exists() && previous.absolutePath != destFile.absolutePath) {
                     runCatching { destFile.delete() }
                     deleteSignatureSidecar(destFile)
+                    // A non-admin cannot repair this, so put the working version back now instead of at restart.
+                    if (requireSigned) loaderDelegate?.loadPlugin(previous.absolutePath)
+                } else if (requireSigned) {
+                    runCatching { destFile.delete() }
+                    deleteSignatureSidecar(destFile)
                 }
+                if (requireSigned) refreshInstalledPlugins()
                 return InstallResult.LoadFailed(
-                    if (loaderDelegate == null) "No plugin loader available"
+                    if (signatureMissing) "Could not save the store signature for '$pluginId'"
+                    else if (loaderDelegate == null) "No plugin loader available"
                     else "Failed to load plugin '$pluginId' (see app logs for details)"
                 )
             }

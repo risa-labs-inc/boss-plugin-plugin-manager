@@ -49,7 +49,7 @@ call arrived on), itself, and any system or non-unloadable plugin.
 `app_install` and `app_uninstall` are open to every user, for store plugins of kind `max-app` only, which is how
 Max's Get apps works for non-admins. Authors can set `kind` at INSERT but cannot change it later; kind alone
 is not approval. Every `max-app` download passes the content-only check (a page plus one inert stub class),
-human review, hash and signature verification. Uninstall additionally requires an explicitly published store row
+human review, hash and signature verification; a version the store has not signed is refused. Uninstall additionally requires an explicitly published store row
 with an approved stable version, since it does not download a jar. Missing publication/version metadata, any
 other kind, or a store that cannot answer is refused. To turn them off on a machine, deny the tools in the BOSS MCP policy.
 

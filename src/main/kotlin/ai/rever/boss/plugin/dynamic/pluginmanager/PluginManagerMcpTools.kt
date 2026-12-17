@@ -165,8 +165,11 @@ internal class PluginManagerMcpToolProvider(
         },
     )
 
-    /** Install ([update] false) or update [id] from the store, pinned to [version] or the latest loadable release. */
-    private suspend fun mutate(id: String, version: String?, update: Boolean): McpToolResult {
+    /**
+     * Install ([update] false) or update [id] from the store, pinned to [version] or the latest loadable release.
+     * [signedOnly] refuses a version the store did not sign; every caller that is not admin-only must set it.
+     */
+    private suspend fun mutate(id: String, version: String?, update: Boolean, signedOnly: Boolean = false): McpToolResult {
         if (update && id in PROTECTED_IDS) {
             return error(id, "Refusing to update MCP channel plugin $id during a tool call; use Toolbox UI")
         }
@@ -188,7 +191,9 @@ internal class PluginManagerMcpToolProvider(
         }
         // Pin the resolved store version. This is the UI version picker's shared path,
         // so a GitHub-origin install cannot redirect an MCP store update to GitHub.
-        return when (val result = api.installStoreVersion(id, target.version, update, allowDowngrade = version != null)) {
+        val result = if (signedOnly) api.installSignedStoreVersion(id, target.version, update, allowDowngrade = version != null)
+            else api.installStoreVersion(id, target.version, update, allowDowngrade = version != null)
+        return when (result) {
             is InstallResult.Success -> outcome(id, if (update) "updated" else "installed",
                 existing?.version, result.plugin.version,
                 result.needsRestart)
@@ -225,7 +230,7 @@ internal class PluginManagerMcpToolProvider(
 
     private fun appInstallTool() = McpToolDefinition.withRbac(
         name = "app_install",
-        description = "Install or update a Max app: a store plugin of kind max-app (content-only, reviewed and signed by the store), at latest or an explicit version. Open to every signed-in user; any other plugin is refused (an admin installs those with plugin_install). Uses the same installer as plugin_install. Returns the same JSON outcome as plugin_install / plugin_update.",
+        description = "Install or update a Max app: a store plugin of kind max-app (content-only, reviewed and signed by the store), at latest or an explicit version. Open to every signed-in user; any other plugin, and any version without a store signature, is refused (an admin installs those with plugin_install). Uses the same installer as plugin_install. Returns the same JSON outcome as plugin_install / plugin_update.",
         inputSchema = VERSION_SCHEMA,
         readOnly = false,
         requiresAdmin = false,
@@ -235,7 +240,7 @@ internal class PluginManagerMcpToolProvider(
             val version = args.string("version")
             if (version != null && version.isBlank()) return@McpToolHandler error(id, "version must not be blank")
             requireMaxApp(id)?.let { return@McpToolHandler it }
-            mutate(id, version, update = installedSnapshot().any { it.pluginId == id })
+            mutate(id, version, update = installedSnapshot().any { it.pluginId == id }, signedOnly = true)
         },
     )
 
